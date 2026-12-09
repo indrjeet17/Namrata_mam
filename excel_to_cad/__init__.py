@@ -19,7 +19,13 @@ from .connectivity import (
 )
 from .corners import CornerConnection, apply_frame_terminations, build_corner_connections
 from .dxf_export import LAYER_DEFINITIONS, build_dxf_document, export_dxf
-from .frames import Frame, build_frame_schedule, compute_frame_counts, place_frames
+from .frames import (
+    Frame,
+    build_frame_schedule,
+    compute_frame_counts,
+    place_frames,
+    place_frames_with_junction_splits,
+)
 from .loader import ColumnDetectionError, detect_columns, load_segments
 from .models import ColumnMapping, LoadResult, Point3D, Segment, ValidationIssue
 from .pipeline import PipelineResult, generate_drawing, run_pipeline
@@ -84,6 +90,7 @@ __all__ = [
     "group_by_wall",
     "load_segments",
     "place_frames",
+    "place_frames_with_junction_splits",
     "run_pipeline",
     "resolve_support_points",
     "supports_at_corners",

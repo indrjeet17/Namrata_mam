@@ -1,4 +1,6 @@
 """Regression tests for trimming only colliding bracket portions at corners."""
+import pytest
+
 from excel_to_cad.frames import Frame
 from excel_to_cad.models import Point3D
 from excel_to_cad.mounted_frames import (
@@ -7,10 +9,10 @@ from excel_to_cad.mounted_frames import (
 )
 
 
-def frame(segment_id, x1, y1, x2, y2):
+def frame(segment_id, x1, y1, x2, y2, frame_type="standard"):
     length = ((x2-x1)**2 + (y2-y1)**2) ** 0.5
     return Frame(
-        segment_id=segment_id, frame_no=1, frame_type="standard",
+        segment_id=segment_id, frame_no=1, frame_type=frame_type,
         length_mm=length, start=Point3D(x1, y1), end=Point3D(x2, y2),
         cumulative_start_mm=0, cumulative_end_mm=length,
     )
@@ -86,4 +88,49 @@ def test_t_junction_suppression_ignores_collinear_continuations():
     frames = [frame("a", 0, 0, 1200, 0), frame("b", 600, 0, 1800, 0)]
     trim_start, trim_end = _t_junction_bracket_suppression(frames)
     assert trim_start == [False, False]
+    assert trim_end == [False, False]
+
+
+# ---------------------------------------------------------------------
+# Trimming is purely geometric (length/position), never conditioned on
+# Frame.frame_type -- _frame_geometry only ever sees a length_mm and two
+# booleans, so every standard/non-standard combination at a corner or
+# T-junction must trim identically. These exercise all four combinations
+# explicitly, per the task's "standard-to-standard / standard-to-non-
+# standard / non-standard-to-standard / non-standard-to-non-standard"
+# connection matrix.
+# ---------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "left_type,right_type",
+    [
+        ("standard", "standard"),
+        ("standard", "custom"),
+        ("custom", "standard"),
+        ("custom", "custom"),
+    ],
+)
+def test_corner_trims_identically_regardless_of_frame_type(left_type, right_type):
+    horizontal = frame("h", 0, 0, 1200, 0, frame_type=left_type)
+    vertical = frame("v", 1200, 0, 1200, 900, frame_type=right_type)
+    trim_start, trim_end = _corner_bracket_suppression([horizontal, vertical])
+    assert trim_end[0] is True   # horizontal's end (at the corner) trimmed
+    assert trim_start[1] is True  # vertical's start (at the corner) trimmed
+    assert trim_start[0] is False and trim_end[1] is False  # far ends untouched
+
+
+@pytest.mark.parametrize(
+    "branch_type,host_segment_type",
+    [
+        ("standard", "standard"),
+        ("standard", "custom"),
+        ("custom", "standard"),
+        ("custom", "custom"),
+    ],
+)
+def test_t_junction_trims_identically_regardless_of_frame_type(branch_type, host_segment_type):
+    host = frame("host", 0, 0, 2400, 0, frame_type=host_segment_type)
+    branch = frame("branch", 1200, 0, 1200, 900, frame_type=branch_type)
+    trim_start, trim_end = _t_junction_bracket_suppression([host, branch])
+    assert trim_start == [False, True]  # host has no endpoint here, never trimmed by this pass
     assert trim_end == [False, False]

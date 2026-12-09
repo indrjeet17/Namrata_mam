@@ -76,6 +76,37 @@ def test_run_pipeline_column_overrides_are_threaded_through(tmp_path):
     assert result.load_result.segments[0].segment_id == "S1"
 
 
+@pytest.mark.parametrize("path", [REPO_ROOT / "testdrawing3.xlsx", REPO_ROOT / "testdrawing4.xlsx"])
+def test_run_pipeline_places_a_real_frame_boundary_at_every_t_junction(path):
+    """Every T-junction the connectivity graph finds on a host segment
+    must have an actual frame start/end landing there (within a tight
+    tolerance) -- not fall mid-frame with no corresponding joint. This is
+    the "non-standard frame positioned first at the T-section" design
+    change: run_pipeline wires graph.t_junctions into
+    build_frame_schedule's junction_splits so this holds for every real
+    T-junction in these two workbooks (the only two containing any)."""
+    import math
+
+    result = run_pipeline(path)
+    assert len(result.graph.t_junctions) > 0  # sanity: this workbook has real T-junctions
+
+    frames_by_segment = {}
+    for f in result.frames:
+        frames_by_segment.setdefault(f.segment_id, []).append(f)
+
+    for tj in result.graph.t_junctions:
+        host_frames = frames_by_segment.get(tj.target_segment_id, [])
+        touches = any(
+            math.hypot(f.start.x - tj.point.x, f.start.y - tj.point.y) < 0.5
+            or math.hypot(f.end.x - tj.point.x, f.end.y - tj.point.y) < 0.5
+            for f in host_frames
+        )
+        assert touches, (
+            f"No frame boundary on host segment {tj.target_segment_id} "
+            f"at T-junction point {tj.point.as_tuple()}"
+        )
+
+
 def test_run_pipeline_reports_sheet_not_found_clearly(tmp_path):
     import openpyxl
     from excel_to_cad import ColumnDetectionError

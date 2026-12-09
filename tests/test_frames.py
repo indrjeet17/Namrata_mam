@@ -22,6 +22,7 @@ from excel_to_cad import (
     compute_frame_counts,
     load_segments,
     place_frames,
+    place_frames_with_junction_splits,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -322,3 +323,144 @@ def test_testdrawing3_s5_shorter_than_standard_is_single_custom_frame():
     assert len(frames) == 1
     assert frames[0].frame_type == "custom"
     assert frames[0].length_mm == pytest.approx(1039.015671984569, abs=1e-6)
+
+
+# ---------------------------------------------------------------------
+# place_frames_with_junction_splits: T-junction frame-boundary placement.
+#
+# "Position the non-standard frame first at the T-section, then the
+# standard frames around it" (not a change to the workbook's own reported
+# whole-segment standard-count/custom-length -- see
+# build_frame_schedule's junction_splits docstring) is read geometrically
+# as: a real frame boundary must land exactly at the junction, and
+# whichever sub-range on either side of it isn't an exact multiple of the
+# standard length contributes ITS custom frame immediately against that
+# boundary -- covering all four standard/non-standard touching
+# combinations below, using only exact arithmetic against the known
+# standard length (1200mm), not invented engineering dimensions.
+# ---------------------------------------------------------------------
+
+def _touching_frames(frames, split_distance_mm):
+    """The frame ending at split_distance_mm (left of the split) and the
+    frame starting there (right of the split), by cumulative distance."""
+    left = next(f for f in frames if f.cumulative_end_mm == pytest.approx(split_distance_mm, abs=1e-6))
+    right = next(f for f in frames if f.cumulative_start_mm == pytest.approx(split_distance_mm, abs=1e-6))
+    return left, right
+
+
+def test_junction_split_standard_to_standard():
+    # [0,2400] = exactly 2 standard frames (no remainder); [2400,3600] =
+    # exactly 1 standard frame -- both sides of the split are standard.
+    s = seg("S1", 0, 0, 3600, 0)
+    frames = place_frames_with_junction_splits(s, [2400.0], 1200.0)
+    left, right = _touching_frames(frames, 2400.0)
+    assert left.frame_type == "standard" and left.length_mm == pytest.approx(1200.0)
+    assert right.frame_type == "standard" and right.length_mm == pytest.approx(1200.0)
+    assert sum(f.length_mm for f in frames) == pytest.approx(3600.0)
+
+
+def test_junction_split_standard_to_non_standard():
+    # [0,2400] = exactly 2 standard frames; [2400,3100] = 700mm, shorter
+    # than one standard frame -- a single custom frame on the right.
+    s = seg("S1", 0, 0, 3100, 0)
+    frames = place_frames_with_junction_splits(s, [2400.0], 1200.0)
+    left, right = _touching_frames(frames, 2400.0)
+    assert left.frame_type == "standard"
+    assert right.frame_type == "custom" and right.length_mm == pytest.approx(700.0)
+
+
+def test_junction_split_non_standard_to_standard():
+    # [0,1300] = 1300mm = 1 standard + 100mm remainder -- custom touches
+    # the junction from the left; [1300,2500] = exactly 1200mm standard.
+    s = seg("S1", 0, 0, 2500, 0)
+    frames = place_frames_with_junction_splits(s, [1300.0], 1200.0)
+    left, right = _touching_frames(frames, 1300.0)
+    assert left.frame_type == "custom" and left.length_mm == pytest.approx(100.0)
+    assert right.frame_type == "standard" and right.length_mm == pytest.approx(1200.0)
+
+
+def test_junction_split_non_standard_to_non_standard():
+    # [0,1300] = custom 100mm remainder touching from the left;
+    # [1300,2000] = 700mm, shorter than one standard frame -- custom from
+    # the right too.
+    s = seg("S1", 0, 0, 2000, 0)
+    frames = place_frames_with_junction_splits(s, [1300.0], 1200.0)
+    left, right = _touching_frames(frames, 1300.0)
+    assert left.frame_type == "custom" and left.length_mm == pytest.approx(100.0)
+    assert right.frame_type == "custom" and right.length_mm == pytest.approx(700.0)
+
+
+def test_junction_split_preserves_standard_length_and_total_coverage():
+    """Standard frames elsewhere in the schedule keep their full intended
+    length -- splitting at a junction only affects the two sub-ranges
+    immediately adjacent to it, not the rest of the segment -- and every
+    frame's length still sums to the segment's total (no gaps/overlaps
+    introduced by splitting)."""
+    s = seg("S1", 0, 0, 6000, 0)
+    frames = place_frames_with_junction_splits(s, [3700.0], 1200.0)
+    standard = [f for f in frames if f.frame_type == "standard"]
+    assert all(f.length_mm == pytest.approx(1200.0) for f in standard)
+    assert sum(f.length_mm for f in frames) == pytest.approx(6000.0)
+    # frame_no is contiguous and 1-based across the whole segment, not
+    # reset per sub-range.
+    assert [f.frame_no for f in frames] == list(range(1, len(frames) + 1))
+
+
+def test_junction_split_endpoint_coordinates_are_exact():
+    """The frame touching the segment's own true end still snaps exactly
+    to segment.end (same float-exactness guarantee place_frames gives),
+    and the two frames touching the split point share that exact
+    coordinate -- no gap or overlap at the junction."""
+    s = seg("S1", 100.0, 200.0, 100.0 + 2500.0, 200.0)
+    frames = place_frames_with_junction_splits(s, [1300.0], 1200.0)
+    left, right = _touching_frames(frames, 1300.0)
+    assert left.end.as_tuple() == right.start.as_tuple()
+    assert frames[-1].end.as_tuple() == s.end.as_tuple()
+
+
+def test_junction_split_with_no_real_splits_matches_place_frames():
+    """A split distance at (or within tolerance of) either true endpoint
+    isn't a real junction -- it's filtered out, falling back to plain
+    place_frames behavior, not an invented near-zero-length frame."""
+    s = seg("S1", 0, 0, 2500, 0)
+    via_splits = place_frames_with_junction_splits(s, [0.0, 2500.0], 1200.0)
+    via_plain = place_frames(s, 1200.0)
+    assert [(f.frame_type, round(f.length_mm, 6)) for f in via_splits] == \
+        [(f.frame_type, round(f.length_mm, 6)) for f in via_plain]
+
+
+def test_junction_split_dedupes_near_duplicate_split_points():
+    """Two T-junctions whose touch points land within tolerance of each
+    other (e.g. two branches meeting the host at ~the same spot) must not
+    create a degenerate near-zero-length frame between them."""
+    s = seg("S1", 0, 0, 2500, 0)
+    frames = place_frames_with_junction_splits(s, [1300.0, 1300.0005], 1200.0, tolerance_mm=1e-3)
+    distances = sorted({round(f.cumulative_start_mm, 2) for f in frames} |
+                        {round(f.cumulative_end_mm, 2) for f in frames})
+    assert 1300.0 in [round(d, 1) for d in distances]
+    assert all(f.length_mm > 1e-3 for f in frames)
+
+
+def test_build_frame_schedule_with_junction_splits_adds_info_not_warning():
+    """A segment that gets split emits an informational note (not a
+    warning) explaining why its standard/custom counts now differ from
+    the workbook's own single whole-segment report -- the workbook report
+    is intentionally superseded here, not disagreed with."""
+    s = seg(
+        "S1", 0, 0, 2500, 0,
+        reported_standard_frame_count=2, reported_custom_frame_length_mm=100.0,
+    )
+    frames, issues = build_frame_schedule([s], junction_splits={"S1": [1300.0]})
+    assert len(frames) == 3  # custom(1200..) + standard + ... matches the 4-combo tests above
+    assert all(i.severity == "info" for i in issues)
+    assert any("T-junction" in i.message for i in issues)
+
+
+def test_build_frame_schedule_without_junction_splits_is_unaffected():
+    """Omitting junction_splits (the default) leaves existing behavior
+    completely unchanged -- same frames, same warnings, as before this
+    feature existed."""
+    s = seg("S1", 0, 0, 2500, 0, reported_standard_frame_count=2)
+    with_default = build_frame_schedule([s])
+    without_param = build_frame_schedule([s], junction_splits=None)
+    assert with_default == without_param

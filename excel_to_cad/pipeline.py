@@ -84,10 +84,29 @@ def run_pipeline(
     corners = build_corner_connections(
         graph, segments, bracket_symbol=bracket_symbol, tolerance_mm=coincidence_tolerance_mm,
     )
+
+    # T-junctions: a branch segment's endpoint touches a *continuous* host
+    # segment's interior (connectivity.py never splits the host's own
+    # geometry there). Frame sequencing below needs a real frame boundary
+    # -- a non-standard frame, if the resulting sub-range isn't an exact
+    # multiple of the standard length -- to land exactly at that point, so
+    # the touching connection actually has hardware to attach to, instead
+    # of landing mid-frame with the host's rails continuing straight
+    # through uninterrupted.
+    by_segment_id = {s.segment_id: s for s in segments}
+    junction_splits: Dict[str, List[float]] = {}
+    for tj in graph.t_junctions:
+        host = by_segment_id.get(tj.target_segment_id)
+        if host is None:
+            continue
+        distance_mm = tj.t * host.geometric_length_mm
+        junction_splits.setdefault(tj.target_segment_id, []).append(distance_mm)
+
     frames, frame_issues = build_frame_schedule(
         segments,
         default_standard_frame_length_mm=default_standard_frame_length_mm,
         tolerance_mm=length_tolerance_mm,
+        junction_splits=junction_splits,
     )
     corners = apply_frame_terminations(corners, graph, frames)
 

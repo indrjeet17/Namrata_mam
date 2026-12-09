@@ -76,6 +76,96 @@ def compute_frame_counts(
     return standard_count, remainder
 
 
+def _place_frames_in_range(
+    segment: Segment,
+    point_at,
+    range_start_mm: float,
+    range_end_mm: float,
+    first_frame_no: int,
+    standard_frame_length_mm: float,
+    tolerance_mm: float,
+    range_end_point: Point3D,
+) -> List[Frame]:
+    """
+    Tile standard + (optional) custom frames across [range_start_mm,
+    range_end_mm] along `segment`'s line (NOT necessarily the segment's
+    own full [0, length] span -- see place_frames_with_junction_splits,
+    which calls this once per sub-range between T-junction split points).
+    Standard frames pack from range_start_mm; any remainder is a single
+    custom frame flush against range_end_mm -- "the non-standard frame
+    positioned first at the junction, standard frames positioned around
+    it", read as: walking the segment from its own start, a sub-range's
+    custom frame (if any) is the one immediately preceding the junction
+    that bounds this sub-range on its right, and the next sub-range's
+    standard frames pick up from there.
+
+    `range_end_point` is used for the final frame's end coordinate
+    (exact, not recomputed via point_at) when range_end_mm is the
+    segment's own true endpoint, to avoid floating-point drift -- see the
+    no-remainder branch below, same rationale as the original
+    single-range implementation.
+    """
+    range_length_mm = range_end_mm - range_start_mm
+    standard_count, remainder = compute_frame_counts(
+        range_length_mm, standard_frame_length_mm, tolerance_mm
+    )
+
+    frames: List[Frame] = []
+    for idx in range(standard_count):
+        cumulative_start = range_start_mm + idx * standard_frame_length_mm
+        cumulative_end = cumulative_start + standard_frame_length_mm
+        frames.append(Frame(
+            segment_id=segment.segment_id,
+            frame_no=first_frame_no + idx,
+            frame_type="standard",
+            length_mm=standard_frame_length_mm,
+            start=point_at(cumulative_start),
+            end=point_at(cumulative_end),
+            cumulative_start_mm=cumulative_start,
+            cumulative_end_mm=cumulative_end,
+        ))
+
+    if remainder > 0:
+        cumulative_start = range_start_mm + standard_count * standard_frame_length_mm
+        frames.append(Frame(
+            segment_id=segment.segment_id,
+            frame_no=first_frame_no + standard_count,
+            frame_type="custom",
+            length_mm=remainder,
+            start=point_at(cumulative_start),
+            end=range_end_point,  # exact endpoint, see note below
+            cumulative_start_mm=cumulative_start,
+            cumulative_end_mm=range_end_mm,
+        ))
+    elif frames:
+        # No remainder (exact multiple of F): the last standard frame
+        # must still end exactly at the range's actual endpoint, not a
+        # recomputed point that could differ from it by floating-point
+        # noise -- "ensure the final frame terminates at the actual
+        # segment endpoint" (plan, Phase 4), generalized here to "the
+        # actual range endpoint" (the segment's own end, or a T-junction
+        # split point).
+        frames[-1] = replace(frames[-1], end=range_end_point, cumulative_end_mm=range_end_mm)
+
+    return frames
+
+
+def _segment_point_at_fn(segment: Segment):
+    length_mm = segment.geometric_length_mm
+    ux = (segment.end.x - segment.start.x) / length_mm
+    uy = (segment.end.y - segment.start.y) / length_mm
+    uz = (segment.end.z - segment.start.z) / length_mm
+
+    def point_at(distance_mm: float) -> Point3D:
+        return Point3D(
+            segment.start.x + ux * distance_mm,
+            segment.start.y + uy * distance_mm,
+            segment.start.z + uz * distance_mm,
+        )
+
+    return point_at
+
+
 def place_frames(
     segment: Segment,
     standard_frame_length_mm: float = DEFAULT_STANDARD_FRAME_LENGTH_MM,
@@ -92,58 +182,67 @@ def place_frames(
             f"length ({length_mm}mm); cannot place frames."
         )
 
-    standard_count, remainder = compute_frame_counts(
-        length_mm, standard_frame_length_mm, tolerance_mm
+    point_at = _segment_point_at_fn(segment)
+    return _place_frames_in_range(
+        segment, point_at, 0.0, length_mm, 1,
+        standard_frame_length_mm, tolerance_mm, segment.end,
     )
 
-    ux = (segment.end.x - segment.start.x) / length_mm
-    uy = (segment.end.y - segment.start.y) / length_mm
-    uz = (segment.end.z - segment.start.z) / length_mm
 
-    def point_at(distance_mm: float) -> Point3D:
-        return Point3D(
-            segment.start.x + ux * distance_mm,
-            segment.start.y + uy * distance_mm,
-            segment.start.z + uz * distance_mm,
+def place_frames_with_junction_splits(
+    segment: Segment,
+    split_distances_mm: List[float],
+    standard_frame_length_mm: float = DEFAULT_STANDARD_FRAME_LENGTH_MM,
+    tolerance_mm: float = DEFAULT_LENGTH_TOLERANCE_MM,
+) -> List[Frame]:
+    """
+    Like place_frames, but first splits the segment at every T-junction
+    touch point in split_distances_mm (absolute distance from the
+    segment's own start, 0 < d < length) and tiles each resulting
+    sub-range independently -- guaranteeing a real frame boundary lands
+    exactly at every T-junction, instead of the junction falling mid-frame
+    with no corresponding joint/hardware at all.
+
+    Within each sub-range, standard frames pack from its lower bound and
+    any remainder is a custom frame flush against its upper bound (same
+    rule as place_frames, just applied per sub-range) -- so at a given
+    junction, the sub-range ending there contributes its own custom
+    (non-standard) frame "first", immediately against the junction,
+    with the next sub-range's standard frames tiling outward from there.
+
+    Split points within tolerance_mm of 0, of the segment's own length,
+    or of each other are treated as not splitting anything there (already
+    the segment's own endpoint, or a duplicate/near-duplicate of another
+    split) -- this never invents an extra near-zero-length frame.
+    """
+    length_mm = segment.geometric_length_mm
+    if length_mm <= tolerance_mm:
+        raise ValueError(
+            f"Segment {segment.segment_id} has non-positive/near-zero "
+            f"length ({length_mm}mm); cannot place frames."
         )
 
-    frames: List[Frame] = []
-    # Cumulative start computed by direct multiplication (idx * F), not
-    # repeated addition, to avoid accumulating floating-point drift over
-    # many frames.
-    for idx in range(standard_count):
-        cumulative_start = idx * standard_frame_length_mm
-        cumulative_end = cumulative_start + standard_frame_length_mm
-        frames.append(Frame(
-            segment_id=segment.segment_id,
-            frame_no=idx + 1,
-            frame_type="standard",
-            length_mm=standard_frame_length_mm,
-            start=point_at(cumulative_start),
-            end=point_at(cumulative_end),
-            cumulative_start_mm=cumulative_start,
-            cumulative_end_mm=cumulative_end,
-        ))
+    cleaned: List[float] = []
+    for d in sorted(split_distances_mm):
+        if d <= tolerance_mm or d >= length_mm - tolerance_mm:
+            continue  # at/past the segment's own endpoint -- not a real split
+        if cleaned and d - cleaned[-1] <= tolerance_mm:
+            continue  # duplicate/near-duplicate of the previous split point
+        cleaned.append(d)
 
-    if remainder > 0:
-        cumulative_start = standard_count * standard_frame_length_mm
-        frames.append(Frame(
-            segment_id=segment.segment_id,
-            frame_no=standard_count + 1,
-            frame_type="custom",
-            length_mm=remainder,
-            start=point_at(cumulative_start),
-            end=segment.end,  # exact endpoint, see note below
-            cumulative_start_mm=cumulative_start,
-            cumulative_end_mm=length_mm,
-        ))
-    elif frames:
-        # No remainder (exact multiple of F): the last standard frame
-        # must still end exactly at the segment's actual endpoint, not a
-        # recomputed point that could differ from it by floating-point
-        # noise -- "ensure the final frame terminates at the actual
-        # segment endpoint" (plan, Phase 4).
-        frames[-1] = replace(frames[-1], end=segment.end, cumulative_end_mm=length_mm)
+    point_at = _segment_point_at_fn(segment)
+    boundaries = [0.0] + cleaned + [length_mm]
+
+    frames: List[Frame] = []
+    next_frame_no = 1
+    for range_start, range_end in zip(boundaries, boundaries[1:]):
+        range_end_point = segment.end if range_end >= length_mm - tolerance_mm else point_at(range_end)
+        range_frames = _place_frames_in_range(
+            segment, point_at, range_start, range_end, next_frame_no,
+            standard_frame_length_mm, tolerance_mm, range_end_point,
+        )
+        frames.extend(range_frames)
+        next_frame_no += len(range_frames)
 
     return frames
 
@@ -153,6 +252,7 @@ def build_frame_schedule(
     default_standard_frame_length_mm: float = DEFAULT_STANDARD_FRAME_LENGTH_MM,
     tolerance_mm: float = DEFAULT_LENGTH_TOLERANCE_MM,
     reported_value_tolerance_mm: float = DEFAULT_REPORTED_VALUE_TOLERANCE_MM,
+    junction_splits: Optional[Dict[str, List[float]]] = None,
 ) -> Tuple[List[Frame], List[ValidationIssue]]:
     """
     Place frames for every segment independently (no remainder carried
@@ -165,14 +265,36 @@ def build_frame_schedule(
     provided one (confirmed in Phase 1 to be given per-segment, not a
     single workbook-wide constant); `default_standard_frame_length_mm` is
     only a fallback for segments where it's absent.
+
+    `junction_splits`, if given, maps segment_id -> list of absolute
+    distances (from that segment's own start) where a T-junction touches
+    its interior (see connectivity.ConnectivityGraph.t_junctions, as a
+    continuous/host member). A segment with one or more entries there is
+    tiled with place_frames_with_junction_splits instead of place_frames,
+    so a real frame boundary -- a non-standard frame, if the resulting
+    sub-range isn't an exact multiple of the standard length -- lands
+    exactly at the junction, instead of the junction falling mid-frame
+    with no corresponding hardware there at all. This deliberately
+    supersedes the workbook's own single whole-segment
+    standard-count/custom-length report for that segment (which reflects
+    the un-split, "remainder forced to the segment's far end" layout) --
+    the cross-validation below is skipped for split segments rather than
+    reported as a spurious disagreement.
     """
     all_frames: List[Frame] = []
     issues: List[ValidationIssue] = []
+    junction_splits = junction_splits or {}
 
     for segment in segments:
         frame_length = segment.standard_frame_size_mm or default_standard_frame_length_mm
+        splits = junction_splits.get(segment.segment_id) or []
         try:
-            frames = place_frames(segment, frame_length, tolerance_mm)
+            if splits:
+                frames = place_frames_with_junction_splits(
+                    segment, splits, frame_length, tolerance_mm,
+                )
+            else:
+                frames = place_frames(segment, frame_length, tolerance_mm)
         except ValueError as exc:
             issues.append(ValidationIssue(
                 severity="error", segment_id=segment.segment_id, message=str(exc),
@@ -180,6 +302,24 @@ def build_frame_schedule(
             continue
 
         all_frames.extend(frames)
+
+        if splits:
+            # The workbook's reported standard-count/custom-length reflect
+            # the un-split layout -- comparing them against a
+            # junction-split schedule (which may now have more than one
+            # custom frame) would be a false mismatch, not a real one, so
+            # it's reported as an informational note instead of a warning.
+            issues.append(ValidationIssue(
+                severity="info",
+                segment_id=segment.segment_id,
+                message=(
+                    f"Frame schedule split at {len(splits)} T-junction(s) "
+                    f"along this segment's interior -- standard/custom frame "
+                    f"counts and positions intentionally differ from the "
+                    f"workbook's single whole-segment report."
+                ),
+            ))
+            continue
 
         standard_count = sum(1 for f in frames if f.frame_type == "standard")
         custom_frames = [f for f in frames if f.frame_type == "custom"]
