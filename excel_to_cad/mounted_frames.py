@@ -214,10 +214,77 @@ def _corner_bracket_suppression(frames, tolerance=1.0):
     return trim_start, trim_end
 
 
+def _closest_point_on_frame(point, frame):
+    """Closest point to `point` on frame's line, clamped to [0,1] -- same
+    formula as connectivity._closest_point_on_segment, applied to the final
+    tiled Frame geometry instead of the source Segment."""
+    ax, ay = frame.start.x, frame.start.y
+    bx, by = frame.end.x, frame.end.y
+    dx, dy = bx - ax, by - ay
+    length_sq = dx * dx + dy * dy
+    if length_sq == 0:
+        return 0.0, math.hypot(point.x - ax, point.y - ay)
+    t = ((point.x - ax) * dx + (point.y - ay) * dy) / length_sq
+    t_clamped = max(0.0, min(1.0, t))
+    cx, cy = ax + t_clamped * dx, ay + t_clamped * dy
+    return t_clamped, math.hypot(point.x - cx, point.y - cy)
+
+
+def _t_junction_bracket_suppression(frames, tolerance=1.0):
+    """Find a frame end that butts into the INTERIOR span of a different
+    frame (a T-junction, per connectivity.py's t_junction node
+    classification -- a real and common connection in the sample data, not
+    an edge case) and trim only that end's own overlap zone.
+
+    The continuous frame being butted into is not itself trimmed: it has no
+    endpoint at the touch point (a T-junction never splits a segment's own
+    geometry -- see connectivity.py), so there is no bracket of its own
+    there to clip, only mid-span rails/fins, which the branch frame's own
+    end-zone trim (sized to the shared 40x40 profile width on both sides,
+    confirmed against the reference drawing's "Aluminium Profile
+    specification: 40x40x2.0") is already sized to clear.
+    """
+    vectors = []
+    for frame in frames:
+        dx = frame.end.x - frame.start.x
+        dy = frame.end.y - frame.start.y
+        length = math.hypot(dx, dy) or 1.0
+        vectors.append((dx / length, dy / length))
+
+    trim_start = [False] * len(frames)
+    trim_end = [False] * len(frames)
+
+    for i, frame in enumerate(frames):
+        for which_end, p in (("start", frame.start), ("end", frame.end)):
+            best = None  # (distance, j, t)
+            for j, target in enumerate(frames):
+                if j == i:
+                    continue
+                t, dist = _closest_point_on_frame(p, target)
+                if 0.0 + 1e-6 < t < 1.0 - 1e-6 and (best is None or dist < best[0]):
+                    best = (dist, j, t)
+            if best is None or best[0] > tolerance:
+                continue
+            _, j, _ = best
+            ux, uy = vectors[i]
+            vx, vy = vectors[j]
+            if abs(ux * vx + uy * vy) >= 0.999:
+                continue  # collinear with the frame it touches -- not a real clash
+            if which_end == "start":
+                trim_start[i] = True
+            else:
+                trim_end[i] = True
+
+    return trim_start, trim_end
+
+
 def add_mounted_frame_geometry(msp, frames, layer="MOUNTED_FRAME_GEOMETRY"):
     """Draw every standard/custom frame as detailed hardware aligned to its segment."""
     count = 0
     trim_start, trim_end = _corner_bracket_suppression(frames)
+    t_trim_start, t_trim_end = _t_junction_bracket_suppression(frames)
+    trim_start = [a or b for a, b in zip(trim_start, t_trim_start)]
+    trim_end = [a or b for a, b in zip(trim_end, t_trim_end)]
     for frame_index, frame in enumerate(frames):
         dx = frame.end.x - frame.start.x
         dy = frame.end.y - frame.start.y
