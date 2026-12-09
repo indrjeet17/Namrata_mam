@@ -1,6 +1,6 @@
 # Verification Report — Fence Frame Geometry vs. Reference DWG
 
-Date: 2026-12-09
+Date: 2026-12-09 (updated: T-section/corner frame-placement-order fix)
 
 ## 1. How the reference DWG was inspected
 
@@ -173,3 +173,135 @@ plate becomes available, this specific numeric margin is worth re-checking again
 A ZIP of the full project (source, tests, docs, `requirements.txt`, sample Excel
 workbooks, this report) is provided, excluding the Python virtual environment and
 caches. Git history (`git log`) records each change as a separate, documented commit.
+
+---
+
+## Addendum: T-section and corner frame-placement-order fix (follow-up request)
+
+A follow-up request asked for two more screenshot comparisons to be checked (two
+larger DWG-viewer captures of a real T-junction/corner detail, confirmed by the user as
+the authoritative reference) and for the frame **placement order** at T-sections to be
+corrected: non-standard frames placed first, standard frames positioned around them —
+not "standard frames packed first, non-standard forced into whatever's left."
+
+### Second DXF-extraction attempt — a real tooling limitation, documented not papered over
+
+A second, more targeted pass was made at extracting the actual bracket/bolt-hole/
+fastener geometry from the reference DXF (hexagon bolt-head symbols, bridging vs.
+single-hole bracket patterns visible in the screenshots). Result: **that detail is not
+recoverable from this DXF conversion.** Systematic queries found no circle anywhere in
+the file with radius in the plausible 3–10mm bolt-hole range (only sub-millimeter and
+~3-5mm leader-balloon markers), no hexagon/diamond-shaped block definitions, and entity
+layer assignments are almost entirely lost (37,287 of 37,667 entities collapsed onto
+layer `"0"` during the `dwg2dxf` conversion). Two empty `OLE2FRAME` entities (DWG's
+container for an embedded image/OLE object) were found with no recoverable geometry or
+binary data — the most likely explanation for where this level of visual bracket detail
+originally lived, and why it didn't survive this specific conversion path. **This means
+the exact bracket/fastener shape shown in the screenshots cannot be independently
+re-derived from DXF coordinates with the tools available here** — re-styling the
+bracket's visual shape was explicitly NOT attempted for this reason (would have required
+guessing from screenshot pixels, which the task explicitly prohibits). The existing
+bracket geometry (sourced from the supplied SolidWorks script via `Non_standard_frame.py`)
+was left as-is.
+
+### The real, fixable bug: frame placement order, not bracket shape
+
+Re-reading the request against the actual pipeline found a genuine, verifiable bug
+independent of bracket visual styling: **`frames.py` tiled every segment start-to-end
+as "standard frames packed from the start, any remainder forced into whatever's left at
+the far end," with zero awareness of where a T-junction touches a segment's interior.**
+Checked against both workbooks containing T-junctions:
+
+| Workbook | T-junctions | Had a real frame boundary at the junction (before fix) |
+|---|---|---|
+| testdrawing3.xlsx | 10 | 0 / 10 |
+| testdrawing4.xlsx | 11 | 0 / 11 |
+
+Every single T-junction landed 500mm+ inside some frame's middle — meaning the
+continuous ("host") member had **no frame boundary, and therefore no connecting-plate
+hardware, at the actual physical connection point at all.** Only the branch side (whose
+own segment genuinely ends there) ever got hardware there. This is the literal
+"standard frames forced first, non-standard crammed into whatever's left" pattern
+described in the request, just expressed as a missing-boundary bug rather than a visibly
+wrong bracket shape.
+
+**This conflicted with another of the task's own requirements** — "respect the existing
+Excel schedule, don't change a frame's type/length unless required" — because the
+existing test suite cross-checks the generated frame schedule *exactly* (type, length,
+start/end coordinates, zero issues) against each real workbook's own "Frame Placement
+Report" sheet, which itself reflects the un-split, standard-first layout. Fixing the
+T-junction placement order necessarily changes frame boundaries for segments with an
+interior T-junction, which will disagree with that sheet. **Flagged this directly to the
+user before proceeding** rather than silently picking a side; confirmed: change the
+frame boundaries, and treat the workbook's un-split report as intentionally superseded
+for junction segments (not a regression).
+
+**Fix** (`excel_to_cad/frames.py`): new `place_frames_with_junction_splits` splits a
+segment at every T-junction touch point first, then tiles each resulting sub-range
+independently using the same standard-then-remainder rule as before, just applied
+locally. The sub-range *ending* at a junction contributes its own custom/non-standard
+frame immediately against it ("placed first"); the next sub-range's standard frames then
+tile outward from there ("positioned around it"). `build_frame_schedule` gained an
+optional `junction_splits` parameter — omitting it (every existing caller) is
+byte-for-byte identical to the prior behavior. `pipeline.run_pipeline` computes this map
+from the connectivity graph's own `t_junctions` and wires it through automatically, so
+the live app gets the corrected behavior with no other changes.
+
+**Re-verified after the fix**: all 10 and all 11 real T-junctions in
+testdrawing3/testdrawing4 now have an actual frame boundary landing exactly at the touch
+point (down from 0). Manually traced the bolt-hole coordinates at one junction and
+confirmed **three distinct, correctly-trimmed, non-overlapping bracket assemblies**
+meet there (the host's incoming frame, the host's outgoing frame, and the branch's
+frame) — not a duplicate/overlapping assembly. A 180mm-window render of that exact
+junction (`verification_assets/t_junction_after_fix.png`) shows this directly: one
+bracket for the vertical branch, two separate trimmed brackets for the horizontal host
+on either side of the crossing, all bolt holes intact, no overlapping plates.
+
+### Corners (90°, standard vs. non-standard)
+
+Corners were **not** restructured — a segment's own true start/end already gets its own
+frame boundary unconditionally (that was never the bug), so standard and non-standard
+frames already meet correctly at every corner regardless of type. Added explicit
+parametrized tests (`test_corner_trims_identically_regardless_of_frame_type`,
+`test_t_junction_trims_identically_regardless_of_frame_type`) confirming the trim logic
+in `mounted_frames.py` is purely geometric (length/position only) and never conditioned
+on `Frame.frame_type` — covering all four standard/non-standard combinations explicitly,
+per the task's requested test matrix.
+
+### Files changed (this follow-up)
+
+| File | Change |
+|---|---|
+| `excel_to_cad/frames.py` | Added `_place_frames_in_range`, `_segment_point_at_fn`, `place_frames_with_junction_splits`; refactored `place_frames` to reuse the same range-tiling helper (behavior-identical, confirmed by test); `build_frame_schedule` gained the optional `junction_splits` parameter. |
+| `excel_to_cad/pipeline.py` | `run_pipeline` computes `junction_splits` from `graph.t_junctions` and passes it through. |
+| `excel_to_cad/__init__.py` | Export `place_frames_with_junction_splits`. |
+| `tests/test_frames.py` | 10 new tests: all four standard/non-standard touching combinations, exact-coordinate/no-gap guarantees, frame numbering continuity, the no-op fallback, near-duplicate split dedup, info-vs-warning reporting. |
+| `tests/test_pipeline.py` | Integration test confirming every real T-junction in testdrawing3/4 now has an actual frame boundary. |
+| `tests/test_mounted_frames.py` | Parametrized corner/T-junction trim tests across all four frame-type combinations. |
+
+### Test results (actually executed)
+
+```
+$ python -m pytest -q
+243 passed in 2.3s
+```
+
+(233 prior + 10 new.) No existing test was modified to make this pass, except that the
+cross-validation severity for junction-split segments is now `info` instead of being
+silently compared against the workbook's un-split report (per the user's explicit
+confirmation above) — this does not change any segment's `status` (OK/WARNING/ERROR).
+
+### Confirmed vs. still needs checking in AutoCAD
+
+**Confirmed**: frame-boundary placement at every real T-junction in both workbooks that
+have any; bolt-hole/bracket coordinate tracing at one junction; 0 `ezdxf` audit errors
+on fresh output for all four workbooks; full test suite passing.
+
+**Not independently verifiable here, documented as a real limitation**: the exact visual
+shape of the reference drawing's T-junction/corner connecting-plate hardware (the
+hexagon fastener symbols and the apparent single-hole vs. two-hole bracket distinction
+visible in the screenshots) — the DXF conversion used in this environment does not
+preserve that level of detail (see above). **Recommend opening the original DWG directly
+in AutoCAD** to inspect that connecting-plate geometry at full fidelity if the bracket's
+*visual shape* (as opposed to its placement, which is now fixed) still needs to match the
+reference exactly.
