@@ -233,6 +233,20 @@ def build_dxf_document(
     _draw_corner_markers(msp, corner_connections, corner_marker_size_mm)
 
     support_points = resolve_support_points(support_config, segments, frames, corner_connections)
+    if mount_detailed_frames:
+        # Every frame already gets its own real end-bracket hardware from
+        # add_mounted_frame_geometry (above) at its start/end -- which is
+        # exactly where the "corner" / "segment_endpoint" / "frame_boundary"
+        # placeholder policies also place a generic Phase-6 bracket symbol.
+        # Drawing both at the same point is a duplicate mounting symbol, not
+        # two different pieces of hardware, so the placeholder is skipped
+        # there once real hardware exists. "spacing" and "explicit" points
+        # aren't guaranteed to land on a frame terminus, so they still get
+        # the placeholder.
+        support_points = [
+            p for p in support_points
+            if p.source not in ("corner", "segment_endpoint", "frame_boundary")
+        ]
     _draw_support_symbols(msp, support_points, bracket_radius_mm)
 
     _draw_labels(msp, segments, corner_connections, text_height_mm)

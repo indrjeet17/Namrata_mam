@@ -133,6 +133,27 @@ def test_bracket_symbol_only_drawn_at_real_corners_not_open_ends():
     assert counts[("CORNER_CONNECTIONS", "LINE")] == 2  # one "+" = 2 lines
 
 
+def test_mounted_frame_hardware_suppresses_duplicate_corner_placeholder():
+    """When detailed bracket hardware is drawn, the generic Phase-6
+    placeholder bracket symbol must not also be drawn at the same corner --
+    that corner already gets real bracket geometry from
+    add_mounted_frame_geometry (its two frames' own end brackets), so a
+    second generic circle there is a duplicate mounting symbol, not a
+    second genuine piece of hardware."""
+    segments = [seg("S1", 0, 0, 1200, 0), seg("S2", 1200, 0, 1200, 1200)]
+    frames, corners, _ = build_pipeline(segments)
+
+    doc_without = build_dxf_document(segments, frames, corners, mount_detailed_frames=False)
+    counts_without = entities_by_layer_type(doc_without.modelspace())
+    assert counts_without[("SUPPORT_SYMBOLS", "CIRCLE")] == 1
+
+    doc_with = build_dxf_document(segments, frames, corners, mount_detailed_frames=True)
+    counts_with = entities_by_layer_type(doc_with.modelspace())
+    assert counts_with[("SUPPORT_SYMBOLS", "CIRCLE")] == 0
+    # The real hardware itself must still be present.
+    assert counts_with[("MOUNTED_FRAME_GEOMETRY", "CIRCLE")] > 0
+
+
 def test_segment_label_text_contains_segment_id():
     segments = [seg("S1", 0, 0, 1200, 0)]
     frames, corners, _ = build_pipeline(segments)
